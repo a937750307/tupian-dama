@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>图片打码</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="toolbar">
+    <div class="brand">图片打码</div>
+
+    <div class="group">
+      <button id="openBtn" class="btn" type="button">打开</button>
+    </div>
+
+    <span class="divider"></span>
+
+    <div class="group">
+      <button id="drawTool" class="btn btn-active" type="button">绘制</button>
+      <button id="selectTool" class="btn" type="button">选择</button>
+    </div>
+
+    <span class="divider"></span>
+
+    <div class="group colors" id="colorGroup">
+      <button class="swatch swatch-active" type="button" data-color="#000000" style="background:#000000" aria-label="黑色"></button>
+      <button class="swatch" type="button" data-color="#ffffff" style="background:#ffffff" aria-label="白色"></button>
+      <button class="swatch" type="button" data-color="#808080" style="background:#808080" aria-label="灰色"></button>
+      <label class="color-custom" title="自定义颜色">
+        <input id="customColor" type="color" value="#000000" aria-label="自定义颜色">
+      </label>
+    </div>
+
+    <span class="divider"></span>
+
+    <div class="group">
+      <button id="undoBtn" class="btn" type="button" disabled>撤销</button>
+      <button id="redoBtn" class="btn" type="button" disabled>重做</button>
+      <button id="deleteBtn" class="btn" type="button" disabled>删除</button>
+      <button id="clearBtn" class="btn" type="button" disabled>清空</button>
+    </div>
+
+    <div class="spacer"></div>
+
+    <div class="group zoom">
+      <button id="zoomOut" class="btn btn-icon" type="button" title="缩小">−</button>
+      <span id="zoomLabel" class="zoom-label">100%</span>
+      <button id="zoomIn" class="btn btn-icon" type="button" title="放大">+</button>
+      <button id="fitBtn" class="btn" type="button">适应</button>
+    </div>
+
+    <span class="divider"></span>
+
+    <div class="group">
+      <label class="field" title="导出时限制最长边，留空为原尺寸">
+        <span>最大边</span>
+        <input id="maxEdge" class="input-small" type="number" min="1" step="1" placeholder="原尺寸">
+      </label>
+      <select id="formatSelect" class="select" aria-label="导出格式">
+        <option value="png">PNG</option>
+        <option value="jpeg">JPG</option>
+      </select>
+      <div class="menu-wrap">
+        <button id="loadMenuBtn" class="btn" type="button" disabled>载入<span class="caret"></span></button>
+        <div id="loadMenu" class="menu" hidden>
+          <button id="jsonImportBtn" type="button">载入遮罩模板</button>
+          <button id="applyCurrentBtn" type="button" disabled>所有图片应用当前遮罩</button>
+        </div>
+      </div>
+      <div class="menu-wrap">
+        <button id="exportMenuBtn" class="btn" type="button" disabled>导出<span class="caret"></span></button>
+        <div id="exportMenu" class="menu" hidden>
+          <button id="saveBtn" type="button" disabled>导出图片</button>
+          <button id="copyBtn" type="button" disabled>导出至剪切板</button>
+          <button id="jsonExportBtn" type="button" disabled>导出遮罩模板</button>
+          <button id="zipBtn" type="button" disabled>打包导出</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main id="stage" class="stage">
+    <div id="canvasWrap" class="canvas-wrap">
+      <div id="empty" class="empty">
+        <div class="empty-line">拖入图片 · 或</div>
+        <button id="emptyOpen" class="text-btn" type="button">打开图片</button>
+      </div>
+      <canvas id="canvas" class="canvas" hidden></canvas>
+    </div>
+  </main>
+
+  <div id="filmstrip" class="filmstrip" hidden></div>
+
+  <footer class="statusbar">
+    <span id="imageInfo">—</span>
+    <span id="maskInfo">0 个遮罩</span>
+    <span id="selectionInfo">—</span>
+    <span id="statusHint" class="status-hint">拖拽绘制 · Delete 删除 · Ctrl+C 复制 · Ctrl+A 全选 · 方向键微调 · Ctrl+滚轮 缩放</span>
+  </footer>
+
+  <footer class="recordbar">
+    <span class="record-note">本站内容仅供学习和交流，非商业用途</span>
+    <a class="record-link" href="https://beian.miit.gov.cn/" target="_blank" rel="noopener">浙ICP备2025187466号</a>
+    <a class="record-link" href="https://www.beian.gov.cn/portal/registerSystemInfo?recordcode=33030402001483" target="_blank" rel="noopener"><img class="record-icon" src="https://www.937788.xyz/gonganbeian.png" alt="">浙公网安备33030402001483号</a>
+  </footer>
+
+  <input id="fileInput" type="file" accept="image/*" multiple hidden>
+  <input id="jsonInput" type="file" accept="application/json,.json" hidden>
+
+  <script src="app.js"></script>
+</body>
+</html>
