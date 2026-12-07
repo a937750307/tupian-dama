@@ -246,6 +246,7 @@ body {
 }
 
 .canvas.mode-draw { cursor: crosshair; }
+.canvas.mode-brush { cursor: crosshair; }
 .canvas.mode-select { cursor: default; }
 .canvas.hit { cursor: move; }
 

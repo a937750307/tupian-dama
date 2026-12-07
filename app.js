@@ -31,6 +31,7 @@
     save: $('saveBtn'),
     zip: $('zipBtn'),
     draw: $('drawTool'),
+    brush: $('brushTool'),
     select: $('selectTool'),
     undo: $('undoBtn'),
     redo: $('redoBtn'),
@@ -55,6 +56,7 @@
   let nextId = 1;
   let selected = new Set();
   let drawing = null;
+  let brush = null;
   let moving = null;
   let resizing = null;
   let rotating = null;
@@ -96,8 +98,151 @@
     return rotatePoint(local, rectCenter(r), r.angle || 0);
   }
 
+  // 旋转后矩形的轴对齐包围盒。移动/缩放边界必须按它算，否则
+  // 旋转过的矩形和手柄会跑出画布（用未旋转的 w/h 限制是不够的）
+  function rotatedBounds(w, h, angle) {
+    const rad = (angle || 0) * Math.PI / 180;
+    const c = Math.abs(Math.cos(rad));
+    const s = Math.abs(Math.sin(rad));
+    return { w: w * c + h * s, h: w * s + h * c };
+  }
+
+  // 把矩形位置钳制在画布内，保持 w/h/angle 不变；矩形比画布大时居中
+  function clampRectPosition(x, y, w, h, angle, cw, ch) {
+    const b = rotatedBounds(w, h, angle);
+    const minCx = b.w / 2;
+    const maxCx = cw - b.w / 2;
+    const minCy = b.h / 2;
+    const maxCy = ch - b.h / 2;
+    const cx = minCx > maxCx ? cw / 2 : clamp(x + w / 2, minCx, maxCx);
+    const cy = minCy > maxCy ? ch / 2 : clamp(y + h / 2, minCy, maxCy);
+    return { x: cx - w / 2, y: cy - h / 2 };
+  }
+
+  // 路径遮罩：points 是相对坐标，x/y 是整体偏移（初始 0）。
+  // 矩形保持原结构、无 type 字段，向后兼容已有遮罩模板。
+  function isPathMask(r) {
+    return !!r && r.type === 'path' && Array.isArray(r.points) && r.points.length >= 3;
+  }
+
+  function pathBounds(r) {
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (let i = 0; i < r.points.length; i++) {
+      const p = r.points[i];
+      if (p.x < minx) minx = p.x;
+      if (p.y < miny) miny = p.y;
+      if (p.x > maxx) maxx = p.x;
+      if (p.y > maxy) maxy = p.y;
+    }
+    return { x: minx, y: miny, w: maxx - minx, h: maxy - miny };
+  }
+
+  function maskBounds(r) {
+    if (!isPathMask(r)) return { x: r.x, y: r.y, w: r.w, h: r.h };
+    const b = pathBounds(r);
+    return { x: b.x + r.x, y: b.y + r.y, w: b.w, h: b.h };
+  }
+
+  // 路径只做平移，x/y 是偏移；钳制时依据相对边界反推偏移范围
+  function clampMaskPosition(r, x, y, cw, ch) {
+    if (!isPathMask(r)) return clampRectPosition(x, y, r.w, r.h, r.angle, cw, ch);
+    const b = pathBounds(r);
+    return {
+      x: clamp(x, -b.x, cw - b.x - b.w),
+      y: clamp(y, -b.y, ch - b.y - b.h)
+    };
+  }
+
+  // 返回平移后的新遮罩（不改原对象），矩形与路径统一处理
+  function moveMask(r, x, y, cw, ch, newId) {
+    const pos = clampMaskPosition(r, x, y, cw, ch);
+    if (isPathMask(r)) {
+      return {
+        id: newId == null ? r.id : newId,
+        type: 'path',
+        x: pos.x,
+        y: pos.y,
+        points: r.points,
+        color: r.color
+      };
+    }
+    return {
+      id: newId == null ? r.id : newId,
+      x: pos.x,
+      y: pos.y,
+      w: r.w,
+      h: r.h,
+      angle: r.angle || 0,
+      color: r.color
+    };
+  }
+
+  function pointInPolygon(point, points, ox, oy) {
+    let inside = false;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      const xi = points[i].x + ox;
+      const yi = points[i].y + oy;
+      const xj = points[j].x + ox;
+      const yj = points[j].y + oy;
+      if (((yi > point.y) !== (yj > point.y))
+        && (point.x < (xj - xi) * (point.y - yi) / (yj - yi) + xi)) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  // Douglas-Peucker：把笔刷采集的密集点简化成少量顶点
+  function simplifyPath(points, tolerance) {
+    if (points.length < 3) return points.slice();
+    const sqTol = tolerance * tolerance;
+    function distSq(p, a, b) {
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const len2 = dx * dx + dy * dy;
+      if (len2 === 0) return (p.x - a.x) * (p.x - a.x) + (p.y - a.y) * (p.y - a.y);
+      let t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
+      t = Math.max(0, Math.min(1, t));
+      const ex = p.x - (a.x + t * dx);
+      const ey = p.y - (a.y + t * dy);
+      return ex * ex + ey * ey;
+    }
+    function dp(pts) {
+      if (pts.length < 3) return pts;
+      let maxD = 0;
+      let index = 0;
+      for (let i = 1; i < pts.length - 1; i++) {
+        const d = distSq(pts[i], pts[0], pts[pts.length - 1]);
+        if (d > maxD) { maxD = d; index = i; }
+      }
+      if (maxD <= sqTol) return [pts[0], pts[pts.length - 1]];
+      const left = dp(pts.slice(0, index + 1));
+      const right = dp(pts.slice(index));
+      return left.slice(0, -1).concat(right);
+    }
+    return dp(points);
+  }
+
+  function polygonArea(points) {
+    let a = 0;
+    for (let i = 0, j = points.length - 1; i < points.length; j = i++) {
+      a += (points[j].x + points[i].x) * (points[j].y - points[i].y);
+    }
+    return Math.abs(a / 2);
+  }
+
   function snapshot(rects) {
     return rects.map(function (r) {
+      if (isPathMask(r)) {
+        return {
+          id: r.id,
+          type: 'path',
+          x: r.x,
+          y: r.y,
+          points: r.points.map(function (p) { return { x: p.x, y: p.y }; }),
+          color: r.color
+        };
+      }
       return { id: r.id, x: r.x, y: r.y, w: r.w, h: r.h, angle: r.angle || 0, color: r.color };
     });
   }
@@ -132,11 +277,23 @@
     tctx.fillRect(0, 0, 100, 84);
     tctx.drawImage(d.img, ox, oy, tw, th);
     d.rects.forEach(function (r) {
-      const center = rectCenter(r);
       tctx.save();
+      tctx.fillStyle = r.color;
+      if (isPathMask(r)) {
+        tctx.beginPath();
+        r.points.forEach(function (p, i) {
+          const x = ox + (p.x + r.x) * factor;
+          const y = oy + (p.y + r.y) * factor;
+          if (i === 0) tctx.moveTo(x, y); else tctx.lineTo(x, y);
+        });
+        tctx.closePath();
+        tctx.fill();
+        tctx.restore();
+        return;
+      }
+      const center = rectCenter(r);
       tctx.translate(ox + center.x * factor, oy + center.y * factor);
       tctx.rotate((r.angle || 0) * Math.PI / 180);
-      tctx.fillStyle = r.color;
       tctx.fillRect(-r.w * factor / 2, -r.h * factor / 2, r.w * factor, r.h * factor);
       tctx.restore();
     });
@@ -240,13 +397,21 @@
 
   function abortActiveOperation(finalize) {
     const d = currentDoc();
-    const before = moving ? moving.before : (resizing ? resizing.before : (rotating ? rotating.before : null));
+    // 绘制/笔刷不像移动/缩放/旋转那样事先保存 before，这里统一取当前快照。
+    // 双指介入打断时才能把未松手的遮罩一并落地并进撤销栈，而不是静默丢弃。
+    const before = moving ? moving.before
+      : (resizing ? resizing.before
+      : (rotating ? rotating.before
+      : (d ? snapshot(d.rects) : null)));
+    const pendingDrawing = drawing;
+    const pendingBrush = brush;
     if (!finalize) {
       if (d && moving) d.rects = moving.before;
       if (d && resizing) d.rects = resizing.before;
       if (d && rotating) d.rects = rotating.before;
     }
     drawing = null;
+    brush = null;
     moving = null;
     resizing = null;
     rotating = null;
@@ -254,6 +419,32 @@
       canvas.releasePointerCapture(activePointerId);
     }
     activePointerId = null;
+
+    if (finalize && d) {
+      if (pendingDrawing) {
+        const rect = normalizeRect(pendingDrawing.sx, pendingDrawing.sy, pendingDrawing.cx, pendingDrawing.cy);
+        if (rect.w >= 2 && rect.h >= 2) {
+          rect.id = nextId++;
+          rect.color = color;
+          rect.angle = 0;
+          d.rects = d.rects.concat([rect]);
+          selected = new Set([rect.id]);
+        }
+      }
+      if (pendingBrush) {
+        const pts = pendingBrush.points.slice();
+        const simple = simplifyPath(pts, Math.max(2, 2 / scale));
+        if (simple.length > 1 && (simple[0].x !== simple[simple.length - 1].x || simple[0].y !== simple[simple.length - 1].y)) {
+          simple.push(simple[0]);
+        }
+        if (simple.length >= 4 && polygonArea(simple) >= 16) {
+          const pathMask = { id: nextId++, type: 'path', x: 0, y: 0, points: simple, color: color };
+          d.rects = d.rects.concat([pathMask]);
+          selected = new Set([pathMask.id]);
+        }
+      }
+    }
+
     if (finalize && before) {
       finalizeDirectOperation(before);
     } else {
@@ -308,8 +499,13 @@
     } else if (selected.size === 1) {
       const r = selectedRects()[0];
       if (r) {
-        text = Math.round(r.w) + ' × ' + Math.round(r.h);
-        if (r.angle) text += ' · ' + Math.round(r.angle) + '°';
+        if (isPathMask(r)) {
+          const b = maskBounds(r);
+          text = Math.round(b.w) + ' × ' + Math.round(b.h) + ' · ' + (r.points.length - 1) + ' 点';
+        } else {
+          text = Math.round(r.w) + ' × ' + Math.round(r.h);
+          if (r.angle) text += ' · ' + Math.round(r.angle) + '°';
+        }
       }
     } else if (selected.size > 1) {
       text = selected.size + ' 个选中';
@@ -337,8 +533,10 @@
     ui.fit.disabled = !has;
 
     ui.draw.classList.toggle('btn-active', tool === 'draw');
+    ui.brush.classList.toggle('btn-active', tool === 'brush');
     ui.select.classList.toggle('btn-active', tool === 'select');
     canvas.classList.toggle('mode-draw', tool === 'draw');
+    canvas.classList.toggle('mode-brush', tool === 'brush');
     canvas.classList.toggle('mode-select', tool === 'select');
 
     zoomLabel.textContent = Math.round(scale * 100) + '%';
@@ -354,12 +552,59 @@
     const ys = [r.y, r.y + r.h / 2, r.y + r.h];
     const offset = 28 / scale;
     const margin = 6 / scale;
-    let desired = toGlobal({ x: xs[1], y: ys[0] - offset }, r);
-    if (desired.y < margin) {
-      desired = toGlobal({ x: xs[1], y: ys[2] + offset }, r);
-    }
     const mx = Math.min(margin, canvas.width / 2);
     const my = Math.min(margin, canvas.height / 2);
+
+    // 四条边的外侧中点（局部坐标）。手柄随遮罩旋转/平移自动换边：
+    // 只在画布内的候选里挑全局 y 最小的一条（视觉最靠上），贴左/右边界时
+    // 顶边越界就会自动落到画布内侧的左/右边，不会卡在边缘够不到
+    const localSides = [
+      { x: xs[1], y: ys[0] - offset, nx: 0, ny: -1 },
+      { x: xs[2] + offset, y: ys[1], nx: 1, ny: 0 },
+      { x: xs[1], y: ys[2] + offset, nx: 0, ny: 1 },
+      { x: xs[0] - offset, y: ys[1], nx: -1, ny: 0 }
+    ];
+    const sides = localSides.map(function (s) { return toGlobal(s, r); });
+    const normals = localSides.map(function (s) {
+      const n = rotatePoint({ x: s.nx, y: s.ny }, { x: 0, y: 0 }, r.angle || 0);
+      return n;
+    });
+
+    // 选边规则：手柄放在画布空间最充裕的一侧 —— 居中时在视觉上方，
+    // 遮罩贴左就换到视觉右侧、贴右换到视觉左侧，贴顶换到底边；旋转后
+    // 按旋转后的视觉方向判断，所以旋转不会让手柄卡在侧面或下方。
+    const center = rectCenter(r);
+    const room = [
+      { dir: { x: 0, y: -1 }, score: center.y * 1.4 },               // 上（加权，默认偏上）
+      { dir: { x: 1, y: 0 }, score: canvas.width - center.x },       // 右
+      { dir: { x: 0, y: 1 }, score: canvas.height - center.y },      // 下
+      { dir: { x: -1, y: 0 }, score: center.x }                      // 左
+    ];
+    let target = room[0];
+    for (let i = 1; i < room.length; i++) {
+      if (room[i].score > target.score) target = room[i];
+    }
+
+    function chooseSide() {
+      let best = null;
+      for (let i = 0; i < sides.length; i++) {
+        const g = sides[i];
+        const align = normals[i].x * target.dir.x + normals[i].y * target.dir.y;
+        const inside = g.x >= mx && g.x <= canvas.width - mx && g.y >= my && g.y <= canvas.height - my;
+        const distFromEdge = Math.min(g.x - mx, canvas.width - mx - g.x, g.y - my, canvas.height - my - g.y);
+        if (!best) { best = { g: g, align: align, inside: inside, dist: distFromEdge }; continue; }
+        if (best.inside !== inside) {
+          if (inside) best = { g: g, align: align, inside: inside, dist: distFromEdge };
+        } else if (inside) {
+          if (align > best.align) best = { g: g, align: align, inside: inside, dist: distFromEdge };
+        } else if (distFromEdge > best.dist) {
+          best = { g: g, align: align, inside: inside, dist: distFromEdge };
+        }
+      }
+      return best.g;
+    }
+
+    const desired = chooseSide();
     const rot = toLocal({
       x: clamp(desired.x, mx, canvas.width - mx),
       y: clamp(desired.y, my, canvas.height - my)
@@ -391,31 +636,50 @@
     ctx.drawImage(d.img, 0, 0);
 
     d.rects.forEach(function (r) {
-      const center = rectCenter(r);
       ctx.save();
+      ctx.fillStyle = r.color;
+      if (isPathMask(r)) {
+        ctx.beginPath();
+        r.points.forEach(function (p, i) {
+          const x = p.x + r.x;
+          const y = p.y + r.y;
+          if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+        });
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+      const center = rectCenter(r);
       ctx.translate(center.x, center.y);
       ctx.rotate((r.angle || 0) * Math.PI / 180);
-      ctx.fillStyle = r.color;
       ctx.fillRect(-r.w / 2, -r.h / 2, r.w, r.h);
       ctx.restore();
     });
 
     if (tool === 'select') {
       selectedRects().forEach(function (r) {
-        const center = rectCenter(r);
         ctx.save();
-        ctx.translate(center.x, center.y);
-        ctx.rotate((r.angle || 0) * Math.PI / 180);
         ctx.lineWidth = 1 / scale;
         ctx.setLineDash([4 / scale, 3 / scale]);
         ctx.strokeStyle = '#111';
+        if (isPathMask(r)) {
+          const b = maskBounds(r);
+          ctx.strokeRect(b.x, b.y, b.w, b.h);
+          ctx.restore();
+          return;
+        }
+        const center = rectCenter(r);
+        ctx.translate(center.x, center.y);
+        ctx.rotate((r.angle || 0) * Math.PI / 180);
         ctx.strokeRect(-r.w / 2, -r.h / 2, r.w, r.h);
         ctx.restore();
       });
 
-      if (selected.size === 1) {
-        const r = selectedRects()[0];
-        if (r) {
+      const sole = selected.size === 1 ? selectedRects()[0] : null;
+      if (sole && !isPathMask(sole)) {
+        const r = sole;
+        {
           const handles = handlePositions(r);
           const size = 8 / scale;
           ctx.save();
@@ -461,6 +725,26 @@
       ctx.strokeRect(preview.x, preview.y, preview.w, preview.h);
       ctx.restore();
     }
+
+    if (brush && brush.points.length) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.moveTo(brush.points[0].x, brush.points[0].y);
+      for (let i = 1; i < brush.points.length; i++) {
+        ctx.lineTo(brush.points[i].x, brush.points[i].y);
+      }
+      if (brush.points.length >= 3) {
+        ctx.closePath();
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = color;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+      }
+      ctx.lineWidth = 1.5 / scale;
+      ctx.strokeStyle = '#111';
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   function pointFromEvent(event) {
@@ -478,6 +762,10 @@
     if (!d) return null;
     for (let i = d.rects.length - 1; i >= 0; i--) {
       const r = d.rects[i];
+      if (isPathMask(r)) {
+        if (pointInPolygon(point, r.points, r.x, r.y)) return r;
+        continue;
+      }
       const local = toLocal(point, r);
       if (local.x >= r.x && local.x <= r.x + r.w && local.y >= r.y && local.y <= r.y + r.h) {
         return r;
@@ -489,7 +777,7 @@
   function handleAt(point, wide) {
     if (tool !== 'select' || selected.size !== 1) return null;
     const r = selectedRects()[0];
-    if (!r) return null;
+    if (!r || isPathMask(r)) return null;
     const local = toLocal(point, r);
     const tolerance = (wide ? 16 : 9) / scale;
     const found = localHandlePositions(r).find(function (h) {
@@ -530,20 +818,33 @@
     const center = rotatePoint(localCenter, oldCenter, start.angle || 0);
     const w = right - left;
     const h = bottom - top;
+    const pos = clampRectPosition(
+      center.x - w / 2, center.y - h / 2,
+      w, h, start.angle, canvas.width, canvas.height
+    );
     return {
-      x: clamp(center.x - w / 2, 0, canvas.width - w),
-      y: clamp(center.y - h / 2, 0, canvas.height - h),
+      x: pos.x,
+      y: pos.y,
       w: w,
       h: h,
       angle: start.angle || 0
     };
   }
 
+  function maskChanged(a, b) {
+    if (!b || a.id !== b.id || (a.type || 'rect') !== (b.type || 'rect') || a.color !== b.color) return true;
+    if (isPathMask(a)) {
+      if (a.x !== b.x || a.y !== b.y) return true;
+      if (!b.points || a.points.length !== b.points.length) return true;
+      return a.points.some(function (p, i) {
+        return p.x !== b.points[i].x || p.y !== b.points[i].y;
+      });
+    }
+    return a.x !== b.x || a.y !== b.y || a.w !== b.w || a.h !== b.h || (a.angle || 0) !== (b.angle || 0);
+  }
+
   function rectsChanged(before, after) {
-    return before.some(function (r, index) {
-      const next = after[index];
-      return !next || r.x !== next.x || r.y !== next.y || r.w !== next.w || r.h !== next.h || r.angle !== next.angle;
-    });
+    return before.some(function (r, index) { return maskChanged(r, after[index]); });
   }
 
   function finalizeDirectOperation(before) {
@@ -575,15 +876,7 @@
     const d = currentDoc();
     commit(d.rects.map(function (r) {
       if (!ids.has(r.id)) return r;
-      return {
-        id: r.id,
-        x: clamp(r.x + dx, 0, canvas.width - r.w),
-        y: clamp(r.y + dy, 0, canvas.height - r.h),
-        w: r.w,
-        h: r.h,
-        angle: r.angle || 0,
-        color: r.color
-      };
+      return moveMask(r, r.x + dx, r.y + dy, canvas.width, canvas.height);
     }));
   }
 
@@ -592,15 +885,7 @@
     if (!targets.length) return;
     const d = currentDoc();
     const copies = targets.map(function (r) {
-      return {
-        id: nextId++,
-        x: clamp(r.x + 10, 0, canvas.width - r.w),
-        y: clamp(r.y + 10, 0, canvas.height - r.h),
-        w: r.w,
-        h: r.h,
-        angle: r.angle || 0,
-        color: r.color
-      };
+      return moveMask(r, r.x + 10, r.y + 10, canvas.width, canvas.height, nextId++);
     });
     commit(d.rects.concat(copies));
     selected = new Set(copies.map(function (r) { return r.id; }));
@@ -625,19 +910,37 @@
       const sx = d.img.naturalWidth / source.img.naturalWidth;
       const sy = d.img.naturalHeight / source.img.naturalHeight;
       const rects = source.rects.map(function (r) {
+        if (isPathMask(r)) {
+          const base = {
+            id: nextId++,
+            type: 'path',
+            x: 0,
+            y: 0,
+            points: r.points.map(function (p) {
+              return { x: p.x * sx, y: p.y * sy };
+            }),
+            color: r.color
+          };
+          const pos = clampMaskPosition(base, r.x * sx, r.y * sy, d.img.naturalWidth, d.img.naturalHeight);
+          base.x = pos.x;
+          base.y = pos.y;
+          return base;
+        }
+        const w = clamp(Math.round(r.w * sx), 1, d.img.naturalWidth);
+        const h = clamp(Math.round(r.h * sy), 1, d.img.naturalHeight);
+        const pos = clampRectPosition(
+          Math.round(r.x * sx), Math.round(r.y * sy),
+          w, h, r.angle, d.img.naturalWidth, d.img.naturalHeight
+        );
         return {
           id: nextId++,
-          x: clamp(Math.round(r.x * sx), 0, d.img.naturalWidth),
-          y: clamp(Math.round(r.y * sy), 0, d.img.naturalHeight),
-          w: clamp(Math.round(r.w * sx), 1, d.img.naturalWidth),
-          h: clamp(Math.round(r.h * sy), 1, d.img.naturalHeight),
+          x: pos.x,
+          y: pos.y,
+          w: w,
+          h: h,
           angle: r.angle || 0,
           color: r.color
         };
-      }).map(function (r) {
-        r.x = clamp(r.x, 0, d.img.naturalWidth - r.w);
-        r.y = clamp(r.y, 0, d.img.naturalHeight - r.h);
-        return r;
       });
       d.undo.push(snapshot(d.rects));
       if (d.undo.length > 100) d.undo.shift();
@@ -745,6 +1048,7 @@
     currentIndex = index;
     selected.clear();
     drawing = null;
+    brush = null;
     moving = null;
     resizing = null;
     rotating = null;
@@ -798,11 +1102,23 @@
     }
     out.drawImage(d.img, 0, 0, output.width, output.height);
     d.rects.forEach(function (r) {
-      const center = rectCenter(r);
       out.save();
+      out.fillStyle = r.color;
+      if (isPathMask(r)) {
+        out.beginPath();
+        r.points.forEach(function (p, i) {
+          const x = (p.x + r.x) * factor;
+          const y = (p.y + r.y) * factor;
+          if (i === 0) out.moveTo(x, y); else out.lineTo(x, y);
+        });
+        out.closePath();
+        out.fill();
+        out.restore();
+        return;
+      }
+      const center = rectCenter(r);
       out.translate(center.x * factor, center.y * factor);
       out.rotate((r.angle || 0) * Math.PI / 180);
-      out.fillStyle = r.color;
       out.fillRect(-r.w * factor / 2, -r.h * factor / 2, r.w * factor, r.h * factor);
       out.restore();
     });
@@ -862,6 +1178,16 @@
       width: d.img.naturalWidth,
       height: d.img.naturalHeight,
       masks: d.rects.map(function (r) {
+        if (isPathMask(r)) {
+          return {
+            type: 'path',
+            x: Math.round(r.x), y: Math.round(r.y),
+            points: r.points.map(function (p) {
+              return { x: Math.round(p.x), y: Math.round(p.y) };
+            }),
+            color: r.color
+          };
+        }
         return {
           x: Math.round(r.x), y: Math.round(r.y),
           w: Math.round(r.w), h: Math.round(r.h),
@@ -901,18 +1227,36 @@
         const sx = meta.width ? canvas.width / meta.width : 1;
         const sy = meta.height ? canvas.height / meta.height : 1;
         const rects = masks.map(function (r) {
+          if (r.type === 'path' && Array.isArray(r.points)) {
+            const pts = r.points.filter(function (p) {
+              return p && isFinite(Number(p.x)) && isFinite(Number(p.y));
+            }).map(function (p) {
+              return { x: Number(p.x) * sx, y: Number(p.y) * sy };
+            });
+            if (pts.length < 3) return null;
+            const base = { id: nextId++, type: 'path', x: 0, y: 0, points: pts, color: r.color || '#000000' };
+            const pos = clampMaskPosition(base, (Number(r.x) || 0) * sx, (Number(r.y) || 0) * sy, canvas.width, canvas.height);
+            base.x = pos.x;
+            base.y = pos.y;
+            return base;
+          }
           const w = clamp((Number(r.w) || 0) * sx, 1, canvas.width);
           const h = clamp((Number(r.h) || 0) * sy, 1, canvas.height);
+          const angle = Number(r.angle) || 0;
+          const pos = clampRectPosition(
+            (Number(r.x) || 0) * sx, (Number(r.y) || 0) * sy,
+            w, h, angle, canvas.width, canvas.height
+          );
           return {
             id: nextId++,
-            x: clamp((Number(r.x) || 0) * sx, 0, canvas.width - w),
-            y: clamp((Number(r.y) || 0) * sy, 0, canvas.height - h),
+            x: pos.x,
+            y: pos.y,
             w: w,
             h: h,
-            angle: Number(r.angle) || 0,
+            angle: angle,
             color: r.color || '#000000'
           };
-        });
+        }).filter(Boolean);
         commit(rects);
         selected.clear();
         updateUI();
@@ -1108,6 +1452,15 @@
       return;
     }
 
+    if (tool === 'brush') {
+      const sampleStep = 4 / scale;
+      brush = { points: [point], step: sampleStep };
+      selected.clear();
+      render();
+      updateUI();
+      return;
+    }
+
     const handle = handleAt(point, lastPointerType === 'touch');
     if (handle) {
       const r = selectedRects()[0];
@@ -1183,6 +1536,16 @@
       return;
     }
 
+    if (brush) {
+      const pts = brush.points;
+      const last = pts[pts.length - 1];
+      if (Math.hypot(point.x - last.x, point.y - last.y) >= brush.step) {
+        pts.push(point);
+        render();
+      }
+      return;
+    }
+
     if (rotating) {
       const delta = Math.atan2(point.y - rotating.center.y, point.x - rotating.center.x) - rotating.startPointerAngle;
       let angle = rotating.startAngle + delta * 180 / Math.PI;
@@ -1190,10 +1553,23 @@
       angle = ((angle % 360) + 360) % 360;
       d.rects = d.rects.map(function (r) {
         if (r.id !== rotating.id) return r;
-        return Object.assign({}, r, { angle: angle });
+        const pos = clampRectPosition(
+          r.x, r.y, r.w, r.h, angle, canvas.width, canvas.height
+        );
+        return Object.assign({}, r, { angle: angle, x: pos.x, y: pos.y });
       });
-      render();
+      // 边界修正若移动了中心，就把旋转基准重置到当前中心与角度，
+      // 否则角度计算仍用旧中心，手柄会脱离手指
       const active = d.rects.find(function (r) { return r.id === rotating.id; });
+      if (active) {
+        const c = rectCenter(active);
+        if (c.x !== rotating.center.x || c.y !== rotating.center.y) {
+          rotating.center = c;
+          rotating.startPointerAngle = Math.atan2(point.y - c.y, point.x - c.x);
+          rotating.startAngle = angle;
+        }
+      }
+      render();
       updateReadouts(active, true);
       return;
     }
@@ -1216,10 +1592,7 @@
       d.rects = d.rects.map(function (r) {
         const origin = origins.get(r.id);
         if (!origin) return r;
-        return Object.assign({}, r, {
-          x: clamp(origin.x + dx, 0, canvas.width - r.w),
-          y: clamp(origin.y + dy, 0, canvas.height - r.h)
-        });
+        return moveMask(r, origin.x + dx, origin.y + dy, canvas.width, canvas.height);
       });
       render();
       const first = d.rects.find(function (r) { return origins.has(r.id); });
@@ -1247,6 +1620,7 @@
     if (pinch) return;
     if (activePointerId !== null && event.pointerId !== activePointerId) return;
     const d = currentDoc();
+    const point = pointFromEvent(event);
 
     if (drawing) {
       const rect = normalizeRect(drawing.sx, drawing.sy, drawing.cx, drawing.cy);
@@ -1257,6 +1631,33 @@
         rect.angle = 0;
         commit(d.rects.concat([rect]));
         selected = new Set([rect.id]);
+        updateUI();
+        render();
+      } else {
+        render();
+        updateUI();
+      }
+    }
+
+    if (brush) {
+      // 只保留按住期间真正移动采集到的点；单独“按住不动”只有 1 点，不会生成遮罩
+      const pts = brush.points.slice();
+      const step = brush.step;
+      brush = null;
+      // 松手位置可能比最后一个采样点更远，补上，避免笔画末端被截断
+      const last = pts[pts.length - 1];
+      if (last && Math.hypot(point.x - last.x, point.y - last.y) >= step) {
+        pts.push(point);
+      }
+      // 先按开放折线简化，再闭合，避免首尾重合让 DP 退化
+      const simple = simplifyPath(pts, Math.max(2, 2 / scale));
+      if (simple.length > 1 && (simple[0].x !== simple[simple.length - 1].x || simple[0].y !== simple[simple.length - 1].y)) {
+        simple.push(simple[0]);
+      }
+      if (simple.length >= 4 && polygonArea(simple) >= 16 && d) {
+        const pathMask = { id: nextId++, type: 'path', x: 0, y: 0, points: simple, color: color };
+        commit(d.rects.concat([pathMask]));
+        selected = new Set([pathMask.id]);
         updateUI();
         render();
       } else {
@@ -1404,6 +1805,7 @@
         if (rotating || resizing || moving) updateThumb(d);
       }
       drawing = null;
+      brush = null;
       moving = null;
       resizing = null;
       rotating = null;
@@ -1432,17 +1834,19 @@
     selected.clear();
     updateUI();
   });
-  ui.draw.addEventListener('click', function () {
-    tool = 'draw';
+  function switchTool(next) {
+    if (tool === next) return;
+    // 切换工具时丢弃未完成的笔刷/绘制，避免残留状态影响下一次操作
+    brush = null;
+    drawing = null;
+    tool = next;
     canvas.style.cursor = '';
     updateUI();
     render();
-  });
-  ui.select.addEventListener('click', function () {
-    tool = 'select';
-    updateUI();
-    render();
-  });
+  }
+  ui.draw.addEventListener('click', function () { switchTool('draw'); });
+  ui.brush.addEventListener('click', function () { switchTool('brush'); });
+  ui.select.addEventListener('click', function () { switchTool('select'); });
   ui.jsonExport.addEventListener('click', exportJSON);
   ui.jsonImport.addEventListener('click', function () { jsonInput.click(); });
   ui.applyCurrent.addEventListener('click', applyCurrentToAll);
