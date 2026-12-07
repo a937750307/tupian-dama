@@ -59,7 +59,11 @@
   let resizing = null;
   let rotating = null;
   let activePointerId = null;
+  let lastPointerType = 'mouse';
+  let lastTouchAt = 0;
   let flashTimer = null;
+  const touchPoints = new Map();
+  let pinch = null;
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -190,12 +194,26 @@
     canvas.style.height = Math.round(d.img.naturalHeight * scale) + 'px';
   }
 
-  function setZoom(next) {
+  function setZoom(next, anchorX, anchorY) {
     if (!currentDoc()) return;
-    scale = clamp(next, 0.05, 12);
+    const anchored = anchorX != null && anchorY != null;
+    const before = anchored ? canvas.getBoundingClientRect() : null;
+    const px = anchored && before.width ? (anchorX - before.left) / before.width : 0.5;
+    const py = anchored && before.height ? (anchorY - before.top) / before.height : 0.5;
+    scale = clamp(next, 0.01, 12);
     applyCanvasSize();
+    if (anchored) {
+      const after = canvas.getBoundingClientRect();
+      stage.scrollLeft += (after.left + px * after.width) - anchorX;
+      stage.scrollTop += (after.top + py * after.height) - anchorY;
+    }
     updateUI();
     render();
+  }
+
+  function zoomFromCenter(factor) {
+    const rect = stage.getBoundingClientRect();
+    setZoom(scale * factor, rect.left + rect.width / 2, rect.top + rect.height / 2);
   }
 
   function fitZoom() {
@@ -205,14 +223,80 @@
     const h = Math.max(120, stage.clientHeight - 96);
     scale = Math.min(1, w / d.img.naturalWidth, h / d.img.naturalHeight);
     setZoom(scale);
+    stage.scrollLeft = 0;
+    stage.scrollTop = 0;
   }
 
   function flashStatus(message) {
     statusHint.textContent = message;
+    statusHint.classList.add('flash');
     window.clearTimeout(flashTimer);
     flashTimer = window.setTimeout(function () {
       statusHint.textContent = statusHintDefault;
+      statusHint.classList.remove('flash');
     }, 2400);
+  }
+
+  function abortActiveOperation(finalize) {
+    const d = currentDoc();
+    const before = moving ? moving.before : (resizing ? resizing.before : (rotating ? rotating.before : null));
+    if (!finalize) {
+      if (d && moving) d.rects = moving.before;
+      if (d && resizing) d.rects = resizing.before;
+      if (d && rotating) d.rects = rotating.before;
+    }
+    drawing = null;
+    moving = null;
+    resizing = null;
+    rotating = null;
+    if (activePointerId !== null && canvas.hasPointerCapture(activePointerId)) {
+      canvas.releasePointerCapture(activePointerId);
+    }
+    activePointerId = null;
+    if (finalize && before) {
+      finalizeDirectOperation(before);
+    } else {
+      render();
+      updateUI();
+    }
+  }
+
+  function pinchSnapshot(ids) {
+    const a = touchPoints.get(ids[0]);
+    const b = touchPoints.get(ids[1]);
+    if (!a || !b) return null;
+    return {
+      dist: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)),
+      mid: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }
+    };
+  }
+
+  function startPinch(ids) {
+    const snap = pinchSnapshot(ids);
+    if (!snap) return;
+    abortActiveOperation(true);
+    pinch = {
+      ids: ids,
+      dist: snap.dist,
+      mid: snap.mid,
+      scale: scale,
+      scrollLeft: stage.scrollLeft,
+      scrollTop: stage.scrollTop
+    };
+  }
+
+  function updatePinch() {
+    if (!pinch) return;
+    const snap = pinchSnapshot(pinch.ids);
+    if (!snap) return;
+    const next = clamp(pinch.scale * snap.dist / pinch.dist, 0.01, 12);
+    scale = pinch.scale;
+    applyCanvasSize();
+    stage.scrollLeft = pinch.scrollLeft;
+    stage.scrollTop = pinch.scrollTop;
+    setZoom(next, pinch.mid.x, pinch.mid.y);
+    stage.scrollLeft -= snap.mid.x - pinch.mid.x;
+    stage.scrollTop -= snap.mid.y - pinch.mid.y;
   }
 
   function updateReadouts(preview, withAngle) {
@@ -389,12 +473,12 @@
     return null;
   }
 
-  function handleAt(point) {
+  function handleAt(point, wide) {
     if (tool !== 'select' || selected.size !== 1) return null;
     const r = selectedRects()[0];
     if (!r) return null;
     const local = toLocal(point, r);
-    const tolerance = 9 / scale;
+    const tolerance = (wide ? 16 : 9) / scale;
     const found = localHandlePositions(r).find(function (h) {
       return Math.abs(local.x - h.x) <= tolerance && Math.abs(local.y - h.y) <= tolerance;
     });
@@ -424,9 +508,9 @@
     if (handle.indexOf('n') >= 0) top = local.y;
     if (handle.indexOf('s') >= 0) bottom = local.y;
 
-    left = clamp(left, 0, right - minSize);
+    left = clamp(left, 0, Math.max(0, right - minSize));
     right = clamp(right, left + minSize, canvas.width);
-    top = clamp(top, 0, bottom - minSize);
+    top = clamp(top, 0, Math.max(0, bottom - minSize));
     bottom = clamp(bottom, top + minSize, canvas.height);
 
     const localCenter = { x: (left + right) / 2, y: (top + bottom) / 2 };
@@ -580,7 +664,8 @@
 
   function loadFiles(fileList) {
     const files = Array.prototype.slice.call(fileList).filter(function (file) {
-      return file.type && file.type.indexOf('image/') === 0;
+      if (file.type) return file.type.indexOf('image/') === 0;
+      return /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif)$/i.test(file.name || '');
     });
     if (!files.length) return;
     Promise.all(files.map(fileToDoc)).then(function (loaded) {
@@ -642,6 +727,8 @@
       canvas.releasePointerCapture(activePointerId);
     }
     activePointerId = null;
+    touchPoints.clear();
+    pinch = null;
     canvas.width = d.img.naturalWidth;
     canvas.height = d.img.naturalHeight;
     empty.hidden = true;
@@ -769,12 +856,22 @@
     reader.onload = function () {
       try {
         const data = JSON.parse(reader.result);
-        const masks = Array.isArray(data) ? data : data.masks;
+        let meta = data;
+        let masks = Array.isArray(data) ? data : data.masks;
+        // 打包导出的 masks.json 是 [{name,width,height,masks}, ...]，不是遮罩数组
+        if (Array.isArray(data) && data[0] && Array.isArray(data[0].masks)) {
+          if (data.length !== 1) {
+            window.alert('这是多图打包的遮罩模板，请载入单张导出的模板');
+            return;
+          }
+          meta = data[0];
+          masks = meta.masks;
+        }
         if (!Array.isArray(masks)) throw new Error('缺少 masks 数组');
         const d = currentDoc();
         if (!d) return;
-        const sx = data.width ? canvas.width / data.width : 1;
-        const sy = data.height ? canvas.height / data.height : 1;
+        const sx = meta.width ? canvas.width / meta.width : 1;
+        const sy = meta.height ? canvas.height / meta.height : 1;
         const rects = masks.map(function (r) {
           const w = clamp((Number(r.w) || 0) * sx, 1, canvas.width);
           const h = clamp((Number(r.h) || 0) * sy, 1, canvas.height);
@@ -955,6 +1052,22 @@
   canvas.addEventListener('pointerdown', function (event) {
     const d = currentDoc();
     if (!d || event.button !== 0) return;
+
+    if (event.pointerType === 'touch') {
+      touchPoints.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (!canvas.hasPointerCapture(event.pointerId)) {
+        canvas.setPointerCapture(event.pointerId);
+      }
+      if (touchPoints.size === 2) {
+        startPinch(Array.from(touchPoints.keys()));
+        return;
+      }
+      if (touchPoints.size > 2) return;
+    }
+
+    if (event.isPrimary === false) return;
+    lastPointerType = event.pointerType || 'mouse';
+    if (lastPointerType === 'touch') lastTouchAt = performance.now();
     const point = pointFromEvent(event);
     canvas.setPointerCapture(event.pointerId);
     activePointerId = event.pointerId;
@@ -967,7 +1080,7 @@
       return;
     }
 
-    const handle = handleAt(point);
+    const handle = handleAt(point, lastPointerType === 'touch');
     if (handle) {
       const r = selectedRects()[0];
       const startRect = { id: r.id, x: r.x, y: r.y, w: r.w, h: r.h, angle: r.angle || 0, color: r.color };
@@ -1023,6 +1136,15 @@
   canvas.addEventListener('pointermove', function (event) {
     const d = currentDoc();
     if (!d) return;
+
+    if (event.pointerType === 'touch' && touchPoints.has(event.pointerId)) {
+      touchPoints.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      if (pinch) {
+        updatePinch();
+        return;
+      }
+    }
+    if (activePointerId !== null && event.pointerId !== activePointerId) return;
     const point = pointFromEvent(event);
 
     if (drawing) {
@@ -1078,7 +1200,7 @@
     }
 
     if (tool === 'select') {
-      const handle = handleAt(point);
+      const handle = handleAt(point, event.pointerType === 'touch');
       if (handle) {
         canvas.style.cursor = cursorForHandle(handle);
       } else {
@@ -1090,6 +1212,12 @@
   });
 
   canvas.addEventListener('pointerup', function (event) {
+    if (event.pointerType === 'touch') {
+      if (pinch && pinch.ids.indexOf(event.pointerId) >= 0) pinch = null;
+      touchPoints.delete(event.pointerId);
+    }
+    if (pinch) return;
+    if (activePointerId !== null && event.pointerId !== activePointerId) return;
     const d = currentDoc();
 
     if (drawing) {
@@ -1133,23 +1261,30 @@
     activePointerId = null;
   });
 
-  canvas.addEventListener('pointercancel', function () {
-    activePointerId = null;
-    const d = currentDoc();
-    if (d && moving) d.rects = moving.before;
-    if (d && resizing) d.rects = resizing.before;
-    if (d && rotating) d.rects = rotating.before;
-    drawing = null;
-    moving = null;
-    resizing = null;
-    rotating = null;
-    render();
-    updateUI();
+  canvas.addEventListener('pointercancel', function (event) {
+    if (event.pointerType === 'touch') {
+      if (pinch && pinch.ids.indexOf(event.pointerId) >= 0) pinch = null;
+      touchPoints.delete(event.pointerId);
+    }
+    if (pinch) return;
+    if (activePointerId !== null && event.pointerId !== activePointerId) return;
+    abortActiveOperation();
+  });
+
+  canvas.addEventListener('touchstart', function () {
+    lastTouchAt = performance.now();
+  }, { passive: true });
+
+  window.addEventListener('blur', function () {
+    touchPoints.clear();
+    pinch = null;
   });
 
   canvas.addEventListener('contextmenu', function (event) {
     event.preventDefault();
-    if (tool !== 'select' || !currentDoc()) return;
+    // 手机长按会触发 contextmenu，删除只保留给鼠标右键，避免调整时遮罩被误删
+    const fromTouch = event.pointerType === 'touch' || (performance.now() - lastTouchAt < 1500);
+    if (fromTouch || tool !== 'select' || !currentDoc()) return;
     const hit = hitRect(pointFromEvent(event));
     if (hit) {
       selected = new Set([hit.id]);
@@ -1160,24 +1295,12 @@
   stage.addEventListener('wheel', function (event) {
     if (!currentDoc() || !(event.ctrlKey || event.metaKey)) return;
     event.preventDefault();
-
     const onCanvas = event.target === canvas;
-    let px = 0.5;
-    let py = 0.5;
-
-    if (onCanvas) {
-      const before = canvas.getBoundingClientRect();
-      px = (event.clientX - before.left) / before.width;
-      py = (event.clientY - before.top) / before.height;
-    }
-
-    setZoom(scale * (event.deltaY < 0 ? 1.1 : 1 / 1.1));
-
-    if (onCanvas) {
-      const after = canvas.getBoundingClientRect();
-      stage.scrollLeft += (after.left + px * after.width) - event.clientX;
-      stage.scrollTop += (after.top + py * after.height) - event.clientY;
-    }
+    setZoom(
+      scale * (event.deltaY < 0 ? 1.1 : 1 / 1.1),
+      onCanvas ? event.clientX : null,
+      onCanvas ? event.clientY : null
+    );
   }, { passive: false });
 
   document.addEventListener('keydown', function (event) {
@@ -1253,6 +1376,8 @@
         canvas.releasePointerCapture(activePointerId);
       }
       activePointerId = null;
+      touchPoints.clear();
+      pinch = null;
       selected.clear();
       render();
       updateUI();
@@ -1286,8 +1411,8 @@
   ui.jsonExport.addEventListener('click', exportJSON);
   ui.jsonImport.addEventListener('click', function () { jsonInput.click(); });
   ui.applyCurrent.addEventListener('click', applyCurrentToAll);
-  ui.zoomIn.addEventListener('click', function () { setZoom(scale * 1.25); });
-  ui.zoomOut.addEventListener('click', function () { setZoom(scale / 1.25); });
+  ui.zoomIn.addEventListener('click', function () { zoomFromCenter(1.25); });
+  ui.zoomOut.addEventListener('click', function () { zoomFromCenter(1 / 1.25); });
   ui.fit.addEventListener('click', fitZoom);
 
   fileInput.addEventListener('change', function () {
