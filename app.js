@@ -64,6 +64,7 @@
   let flashTimer = null;
   const touchPoints = new Map();
   let pinch = null;
+  const touchPrimary = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
 
   function clamp(value, min, max) {
     return Math.min(max, Math.max(min, value));
@@ -351,6 +352,18 @@
   function localHandlePositions(r) {
     const xs = [r.x, r.x + r.w / 2, r.x + r.w];
     const ys = [r.y, r.y + r.h / 2, r.y + r.h];
+    const offset = 28 / scale;
+    const margin = 6 / scale;
+    let desired = toGlobal({ x: xs[1], y: ys[0] - offset }, r);
+    if (desired.y < margin) {
+      desired = toGlobal({ x: xs[1], y: ys[2] + offset }, r);
+    }
+    const mx = Math.min(margin, canvas.width / 2);
+    const my = Math.min(margin, canvas.height / 2);
+    const rot = toLocal({
+      x: clamp(desired.x, mx, canvas.width - mx),
+      y: clamp(desired.y, my, canvas.height - my)
+    }, r);
     return [
       { name: 'nw', x: xs[0], y: ys[0] },
       { name: 'n', x: xs[1], y: ys[0] },
@@ -360,7 +373,7 @@
       { name: 'sw', x: xs[0], y: ys[2] },
       { name: 's', x: xs[1], y: ys[2] },
       { name: 'se', x: xs[2], y: ys[2] },
-      { name: 'rot', x: xs[1], y: ys[0] - 28 / scale }
+      { name: 'rot', x: rot.x, y: rot.y }
     ];
   }
 
@@ -417,7 +430,7 @@
 
           const rot = handles.find(function (h) { return h.name === 'rot'; });
           if (rot) {
-            const anchor = toGlobal({ x: r.x + r.w / 2, y: r.y }, r);
+            const anchor = toGlobal({ x: r.x + r.w / 2, y: r.y + r.h / 2 }, r);
             ctx.save();
             ctx.lineWidth = 1 / scale;
             ctx.strokeStyle = '#e0b400';
@@ -664,19 +677,31 @@
 
   function loadFiles(fileList) {
     const files = Array.prototype.slice.call(fileList).filter(function (file) {
-      if (file.type) return file.type.indexOf('image/') === 0;
-      return /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif)$/i.test(file.name || '');
+      // 手机浏览器可能把 HEIC 标成 application/octet-stream 等非图片 MIME，
+      // 因此 type 不匹配时仍按扩展名兜底，不能直接丢弃
+      return (file.type && file.type.indexOf('image/') === 0)
+        || /\.(png|jpe?g|gif|webp|bmp|heic|heif|avif)$/i.test(file.name || '');
     });
     if (!files.length) return;
-    Promise.all(files.map(fileToDoc)).then(function (loaded) {
-      docs = docs.concat(loaded);
-      currentIndex = docs.length - loaded.length;
+    const failed = [];
+    Promise.all(files.map(function (file) {
+      return fileToDoc(file).catch(function (error) {
+        failed.push((file.name || '未命名图片') + '：' + (error.message || '无法读取'));
+        return null;
+      });
+    })).then(function (loaded) {
+      const ok = loaded.filter(Boolean);
+      if (!ok.length) {
+        window.alert('图片读取失败：\n' + failed.join('\n'));
+        return;
+      }
+      docs = docs.concat(ok);
+      currentIndex = docs.length - ok.length;
       empty.hidden = true;
       canvas.hidden = false;
       renderFilmstrip();
       switchTo(currentIndex);
-    }).catch(function (error) {
-      window.alert(error.message || '图片读取失败');
+      if (failed.length) flashStatus('已载入 ' + ok.length + ' 张，' + failed.length + ' 张无法读取');
     });
   }
 
@@ -808,7 +833,10 @@
     const type = isJpeg ? 'image/jpeg' : 'image/png';
     const output = renderToCanvas(d, outputFactor(d), isJpeg);
     const blob = await canvasToBlob(output, type, 0.92);
-    if (blob) downloadBlob(blob, d.name + '-masked.' + (isJpeg ? 'jpg' : 'png'));
+    if (blob) {
+      downloadBlob(blob, d.name + '-masked.' + (isJpeg ? 'jpg' : 'png'));
+      flashStatus('已导出图片');
+    }
   }
 
   async function copyToClipboard() {
@@ -1278,12 +1306,19 @@
   window.addEventListener('blur', function () {
     touchPoints.clear();
     pinch = null;
+    abortActiveOperation();
   });
 
   canvas.addEventListener('contextmenu', function (event) {
     event.preventDefault();
-    // 手机长按会触发 contextmenu，删除只保留给鼠标右键，避免调整时遮罩被误删
-    const fromTouch = event.pointerType === 'touch' || (performance.now() - lastTouchAt < 1500);
+    // 手机长按会触发 contextmenu，删除只保留给鼠标右键，避免调整时遮罩被误删。
+    // contextmenu 是 MouseEvent，pointerType 不可靠；长按可能超过 1.5 秒，
+    // 因此以主输入设备为准，并保留较长时间窗口兜底。
+    const source = event.sourceCapabilities;
+    const fromTouch = event.pointerType === 'touch'
+      || !!(source && source.firesTouchEvents)
+      || touchPrimary
+      || (lastTouchAt > 0 && performance.now() - lastTouchAt < 8000);
     if (fromTouch || tool !== 'select' || !currentDoc()) return;
     const hit = hitRect(pointFromEvent(event));
     if (hit) {
